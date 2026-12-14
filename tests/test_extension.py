@@ -144,6 +144,12 @@ class ExtensionBrowserCase(unittest.TestCase):
             else:
                 body = self.course_title_body
             route.fulfill(json=body)
+        elif url.path == '/play/replay.mp4':
+            self.media_requests.append(route.request.headers.get('range'))
+            if url.query == 'clientUUID=test&t=temporary':
+                route.fulfill(path=Path(__file__).parent / 'fixtures/replay-aac.mp4', content_type='video/mp4')
+            else:
+                route.fulfill(status=500, body='unavailable')
         elif url.path.startswith('/media/'):
             range_header = route.request.headers.get('range')
             self.media_requests.append(range_header)
@@ -620,6 +626,60 @@ class AudioPageTests(ExtensionBrowserCase):
         self.assertEqual(result['codec'], 'mp4a.40.2')
         self.assertGreater(result['size'], 0)
         self.assertTrue(any(',' in header for header in self.media_requests))
+
+    def prepare_player(self, ready=True):
+        self.media['1']['data']['content']['save_playback']['contents'] = f'{ORIGIN}/play/replay.mp4'
+        self.page.route(f'{ORIGIN}/livingroom?*', lambda route: route.fulfill(
+            content_type='text/html', body="""
+                <video preload="none" src="/play/other.mp4?clientUUID=test&amp;t=wrong"></video>
+                <div class="el-message-box">是否自动播放所有直播视频?
+                <button onclick="document.querySelector('#player').src='/play/replay.mp4?clientUUID=test&amp;t=temporary'">取消</button></div>
+                <video id="player" preload="none"></video>
+            """ if ready else '<p>Loading</p>'))
+        self.page.add_init_script("""document.addEventListener('DOMContentLoaded', () => {
+            let frame;
+            chrome.tabs.create = async options => {
+                window.openedTabs.push(options);
+                frame = document.createElement('iframe');
+                const loaded = new Promise(resolve => frame.onload = resolve);
+                frame.src = options.url;
+                document.body.append(frame);
+                await loaded;
+                return {id: 8};
+            };
+            chrome.tabs.get = async id => ({id, url: frame.src});
+            chrome.tabs.remove = async id => {window.closedTab = id; frame.remove()};
+            chrome.scripting.executeScript = async ({func, args}) => {
+                const read = frame.contentWindow.eval('(' + func.toString() + ')');
+                return [{result: read(...args)}];
+            };
+        })""")
+
+    def test_player_retry_after_initial_500_keeps_temporary_url_out_of_report(self):
+        self.prepare_player()
+        self.open_audio()
+        self.wait_complete()
+        self.assertEqual(self.media_requests, ['bytes=0-65535', None])
+        self.assertEqual(self.page.evaluate('window.closedTab'), 8)
+        self.assertEqual(self.page.evaluate('window.openedTabs'), [{
+            'active': False, 'url': f'{ORIGIN}/livingroom?course_id=42&sub_id=1&tenant_code=21'}])
+        self.page.locator('#audio-report-btn').click()
+        self.page.wait_for_function('window.downloads.length === 2')
+        report = base64.b64decode(self.page.evaluate('window.downloads[1].base64'))
+        self.assertNotIn(b'clientUUID', report)
+        item = json.loads(report)['items'][0]
+        self.assertEqual(item['download_method'], 'full')
+        self.assertEqual(item['media_requests'], 2)
+        self.assertIn('HTTP 500', item['fallback_reason'])
+
+    def test_cancel_waiting_for_player_closes_background_tab(self):
+        self.prepare_player(ready=False)
+        self.open_audio()
+        self.page.wait_for_function('window.openedTabs.length === 1')
+        self.page.locator('#cancel-audio').click()
+        expect(self.page.locator('#audio-summary')).to_contain_text('已取消')
+        self.assertEqual(self.page.evaluate('window.closedTab'), 8)
+        self.assertEqual(self.media_requests, ['bytes=0-65535'])
 
     def test_invalid_range_response_automatically_uses_full_download(self):
         self.range_media = True
