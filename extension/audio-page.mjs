@@ -1,3 +1,4 @@
+import { playerMedia } from "./player-media.mjs";
 import { extractAudio } from "./mp4-audio.mjs";
 import { saveBlob } from "./audio-download.mjs";
 
@@ -60,7 +61,14 @@ async function run(ids) {
         result.media_url = media.url;
         result.source_field = media.field;
         setRow(id, "loading", "正在读取回放并提取音轨…", result.title);
+        const url = new URL(media.url);
+        const usePlayer = url.origin === task.origin && url.pathname.startsWith("/play/") &&
+          url.pathname.endsWith(".mp4") && !url.search;
         const audio = await extractAudio(media.url, {
+          getPlayerUrl: usePlayer ? () => {
+            setRow(id, "loading", "正在后台打开课程页，获取临时播放地址…");
+            return playerMedia(task, id, data.tenant_code, media.url, signal);
+          } : undefined,
           signal,
           onProgress(received, total, details) {
             const amount = (received / 1024 / 1024).toFixed(1);

@@ -3,7 +3,12 @@ import { createFile, Log } from "./vendor/mp4box.all.mjs";
 Log.setLogLevel(Log.error);
 const MIB = 1024 * 1024;
 
-export class MediaRequestError extends Error {}
+export class MediaRequestError extends Error {
+  constructor(status) {
+    super(`回放媒体请求失败（HTTP ${status}）`);
+    this.httpStatus = status;
+  }
+}
 export class MediaLimitError extends Error {}
 
 const encoder = new TextEncoder();
@@ -92,8 +97,7 @@ export function createRangeReader(url, {
       try {
         // Never consume a full video when a server ignores or rejects Range.
         if (response.status !== 206) {
-          const message = `回放媒体请求失败（HTTP ${response.status}）`;
-          if (![200, 400, 405, 406, 416, 431, 501].includes(response.status)) throw new MediaRequestError(message);
+          if (![200, 400, 405, 406, 416, 431, 501].includes(response.status)) throw new MediaRequestError(response.status);
           throw new Error(`Range unsupported or resource changed (HTTP ${response.status})`);
         }
         const declaredRange = response.headers.get("Content-Range");

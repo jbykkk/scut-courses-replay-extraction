@@ -99,7 +99,7 @@ async function extractFullAudio(url, { signal, onProgress = () => {} } = {}) {
   }
 }
 
-export async function extractAudio(url, { signal, onProgress = () => {} } = {}) {
+export async function extractAudio(url, { signal, getPlayerUrl, onProgress = () => {} } = {}) {
   signal?.throwIfAborted();
   const controller = new AbortController();
   const cancel = () => controller.abort(signal.reason);
@@ -128,7 +128,12 @@ export async function extractAudio(url, { signal, onProgress = () => {} } = {}) 
     };
   } catch (error) {
     signal?.throwIfAborted();
-    if (error instanceof MediaRequestError || error instanceof MediaLimitError) throw error;
+    if (error instanceof MediaLimitError) throw error;
+    if (error instanceof MediaRequestError) {
+      if (error.httpStatus !== 500 || stats.requests !== 1 || !getPlayerUrl) throw error;
+      // The player URL supports a normal GET even when the initial Range fails.
+      url = await getPlayerUrl();
+    }
     fallbackReason = error.message;
   } finally {
     controller.abort();
