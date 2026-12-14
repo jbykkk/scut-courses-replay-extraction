@@ -36,7 +36,7 @@ export async function playerMedia(task, subId, tenantCode, mediaUrl, signal) {
       const current = await chrome.tabs.get(tab.id);
       if (current.url === page.href) {
         const [frame] = await chrome.scripting.executeScript({
-          target: { tabId: tab.id }, func: readPlayer, args: [origin, courseId, subId, path],
+          target: { tabId: tab.id }, injectImmediately: true, func: readPlayer, args: [origin, courseId, subId, path],
         });
         if (frame?.result) return frame.result;
       }

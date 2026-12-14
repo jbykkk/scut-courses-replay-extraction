@@ -25,8 +25,21 @@ async function server(t, mode = "normal", data = fixture) {
   const pendingStopped = Promise.withResolvers();
   let wireBytes = 0;
   const server = createServer((req, res) => {
+    if (mode === "player" && !req.url.includes("?player")) {
+      requests.push("bare");
+      res.writeHead(500);
+      res.end();
+      return;
+    }
     if (!req.headers.range) {
       requests.push([]);
+      if (mode === "player") {
+        res.writeHead(200, { "Content-Length": data.length, ETag: '"stable"' });
+        // Hold the rest open: the reader must cancel the GET before requesting audio.
+        res.write(data.subarray(0, 32768));
+        res.on("close", () => pendingStopped.resolve());
+        return;
+      }
       wireBytes += data.length;
       res.writeHead(200, { "Content-Length": data.length });
       res.end(data);
@@ -37,6 +50,11 @@ async function server(t, mode = "normal", data = fixture) {
       return { start, end: Math.min(last + 1, data.length) };
     });
     requests.push(ranges);
+    if (mode === "player" && (ranges[0].start === 0 || req.headers["if-range"] !== '"stable"')) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
     if (mode === "denied") { res.writeHead(403); res.end(); return; }
     if (mode === "oversized") {
       res.writeHead(206, { "Content-Range": "bytes 0-31/1073741825" });
@@ -299,4 +317,29 @@ test("cancelling an active concurrent batch closes all requests without full fal
   assert.equal(media.pendingCount, 0);
   assert.equal(media.requests.filter(ranges => ranges.length > 1).length, 4);
   assert.ok(media.requests.every(ranges => ranges.length), "cancellation must not start a full download");
+});
+
+for (const layout of ["leading", "trailing"]) {
+  test(`player GET stops early and retrieves only AAC ranges with ${layout} metadata`, { timeout: 5000 }, async t => {
+    const padded = padMediaData(fixture, 2 * 1024 * 1024);
+    const data = layout === "leading" ? moveMoovToFront(padded) : padded;
+    const media = await server(t, "player", data);
+    const result = await extractAudio(media.url, { getPlayerUrl: async () => media.url + "?player" });
+    await media.pendingStopped;
+    assert.equal(result.method, "ranges");
+    assert.deepEqual(media.requests.slice(0, 2), ["bare", []]);
+    assert.ok(media.requests.slice(2).every(batch => batch.length && batch[0].start >= 32768));
+    assert.equal(result.requests, media.requests.length);
+    // The network may split the server's first write across several chunks.
+    const prefixBytes = result.transferredBytes - media.wireBytes;
+    assert.ok(prefixBytes > 0 && prefixBytes <= 32768);
+    assert.ok(result.transferredBytes < data.length / 4);
+    assert.deepEqual(audioPackets(new Uint8Array(await result.blob.arrayBuffer())).bytes, audioPackets(fixture).bytes);
+  });
+}
+
+test("failed player lookup does not download the bare URL again", async t => {
+  const media = await server(t, "player");
+  await assert.rejects(extractAudio(media.url, { getPlayerUrl: async () => { throw new Error("player timed out"); } }), /player timed out/);
+  assert.deepEqual(media.requests, ["bare"]);
 });

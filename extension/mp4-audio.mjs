@@ -109,31 +109,43 @@ export async function extractAudio(url, { signal, getPlayerUrl, onProgress = () 
   let phase = "index";
   let fraction = 0;
   let fallbackReason;
+  let fromPlayer = false;
   const notify = () => onProgress(stats.transferred_bytes, index?.reader.total || 0, {
     mode: "ranges", phase, progress: phase === "index" ? null : fraction,
   });
   try {
     notify();
-    index = await inspectAudio(url, { signal: controller.signal, stats, maxMediaBytes: MAX_BYTES, onBytes: notify });
+    const options = { signal: controller.signal, stats, maxMediaBytes: MAX_BYTES, onBytes: notify, includePlans: false };
+    try {
+      index = await inspectAudio(url, options);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!(error instanceof MediaRequestError) || error.httpStatus !== 500 || stats.requests !== 1 || !getPlayerUrl) throw error;
+      phase = "player";
+      url = await getPlayerUrl();
+      phase = "index";
+      fromPlayer = true;
+      fallbackReason = error.message;
+      notify();
+      index = await inspectAudio(url, { ...options, streamPrefix: true });
+    }
     phase = "audio";
     const { blob, summary } = await downloadIndexedAudio(index, {
       signal: controller.signal,
+      // Each multipart boundary plus headers costs about 100 bytes on this server.
+      ...(fromPlayer ? { batchSize: 256, maxGap: 100 } : {}),
       onProgress(value) { fraction = value; notify(); },
     });
     signal?.throwIfAborted();
     return {
       blob, duration: index.track.duration / index.track.timescale, codec: index.track.codec,
-      method: "ranges", transferredBytes: summary.transferred_bytes, mediaBytes: summary.media_bytes,
-      requests: summary.requests,
+      method: fromPlayer && !summary.audio_requests && summary.metadata_bytes === summary.media_bytes ? "full" : "ranges",
+      transferredBytes: summary.transferred_bytes, mediaBytes: summary.media_bytes,
+      requests: summary.requests, fallbackReason,
     };
   } catch (error) {
     signal?.throwIfAborted();
-    if (error instanceof MediaLimitError) throw error;
-    if (error instanceof MediaRequestError) {
-      if (error.httpStatus !== 500 || stats.requests !== 1 || !getPlayerUrl) throw error;
-      // The player URL supports a normal GET even when the initial Range fails.
-      url = await getPlayerUrl();
-    }
+    if (phase === "player" || error instanceof MediaLimitError || error instanceof MediaRequestError) throw error;
     fallbackReason = error.message;
   } finally {
     controller.abort();

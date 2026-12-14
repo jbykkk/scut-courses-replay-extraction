@@ -93,7 +93,9 @@ async function run(ids) {
           media_size_bytes: audio.mediaBytes, media_requests: audio.requests,
           ...(audio.fallbackReason ? { fallback_reason: audio.fallbackReason } : {}),
         });
-        setRow(id, "downloaded", `已保存 · ${(duration / 60).toFixed(1)} 分钟 · ${(blob.size / 1024 / 1024).toFixed(1)} MB · 读取 ${(audio.transferredBytes / 1024 / 1024).toFixed(1)} MB`);
+        const savings = audio.transferredBytes < audio.mediaBytes
+          ? ` · 节省 ${((1 - audio.transferredBytes / audio.mediaBytes) * 100).toFixed(1)}%` : "";
+        setRow(id, "downloaded", `已保存 · ${(duration / 60).toFixed(1)} 分钟 · ${(blob.size / 1024 / 1024).toFixed(1)} MB · 读取 ${(audio.transferredBytes / 1024 / 1024).toFixed(1)} MB${savings}`);
       } catch (error) {
         result.status = signal.aborted ? "cancelled" : "error";
         result.reason = signal.aborted ? "已取消" : humanizeError(error);

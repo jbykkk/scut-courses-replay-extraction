@@ -2,6 +2,7 @@ import { createFile, Log } from "./vendor/mp4box.all.mjs";
 
 Log.setLogLevel(Log.error);
 const MIB = 1024 * 1024;
+const INDEX_LIMIT = 16 * MIB;
 
 export class MediaRequestError extends Error {
   constructor(status) {
@@ -78,9 +79,51 @@ export function createRangeReader(url, {
 } = {}) {
   let total = null;
   let validator = null;
+  function checkValidator(response) {
+    const etag = response.headers.get("ETag");
+    const currentValidator = etag && !etag.startsWith("W/") ? etag : response.headers.get("Last-Modified");
+    if (validator && currentValidator && validator !== currentValidator) throw new Error("Media resource changed during download");
+    if (!validator) validator = currentValidator;
+  }
   return {
     stats,
     get total() { return total; },
+    // Player URLs support a regular GET for the prefix. Stop as soon as
+    // MP4Box has the index or asks to jump over the video payload.
+    async readPrefix(consume) {
+      signal?.throwIfAborted();
+      stats.requests++;
+      const response = await fetchImpl(url, {
+        credentials: "include", signal: AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]),
+      });
+      let stream;
+      try {
+        if (response.status !== 200) throw new MediaRequestError(response.status);
+        total = Number(response.headers.get("Content-Length"));
+        if (total > maxMediaBytes) throw new MediaLimitError("回放文件超过 1 GB，请使用命令行 audio 下载");
+        if (!Number.isSafeInteger(total) || total <= 0 || !["identity", null].includes(response.headers.get("Content-Encoding"))) {
+          throw new Error("Unknown media byte layout");
+        }
+        checkValidator(response);
+        stream = response.body.getReader();
+        let start = 0;
+        while (start < total) {
+          const { done, value } = await stream.read();
+          if (done) throw new Error("Truncated MP4 prefix");
+          const end = start + value.byteLength;
+          stats.transferred_bytes += value.byteLength;
+          onBytes();
+          if (end > total || end > INDEX_LIMIT) throw new Error("MP4 index exceeds probe budget");
+          if (!consume({ start, end, data: value })) break;
+          start = end;
+        }
+      } finally {
+        if (stream) {
+          await stream.cancel().catch(() => {});
+          stream.releaseLock();
+        } else await response.body?.cancel().catch(() => {});
+      }
+    },
     async read(ranges) {
       signal?.throwIfAborted();
       const requested = ranges.map(({ start, end }) => ({ start, end: total ? Math.min(end, total) : end }));
@@ -122,10 +165,7 @@ export function createRangeReader(url, {
         const multipart = /^multipart\/byteranges\s*;/i.test(type);
         const boundary = /\bboundary=(?:"([^"]+)"|([^;\s]+))/i.exec(type);
         const parts = multipart ? parseMultipart(bytes, boundary?.[1] || boundary?.[2]) : [{ ...contentRange(response.headers.get("Content-Range")), data: bytes }];
-        const etag = response.headers.get("ETag");
-        const currentValidator = etag && !etag.startsWith("W/") ? etag : response.headers.get("Last-Modified");
-        if (validator && currentValidator && validator !== currentValidator) throw new Error("Media resource changed during download");
-        if (!validator) validator = currentValidator;
+        checkValidator(response);
         parts.sort((a, b) => a.start - b.start);
         for (const [index, part] of parts.entries()) {
           if (part.total > maxMediaBytes) throw new MediaLimitError("回放文件超过 1 GB，请使用命令行 audio 下载");
@@ -200,20 +240,26 @@ export async function inspectAudio(url, options = {}) {
   let offset = 0;
   file.onReady = value => { info = value; };
   file.onError = message => { error = new Error(`MP4 parsing failed: ${message}`); };
+  function consume(part) {
+    if (cached.at(-1)?.end === part.start) cached.at(-1).end = part.end;
+    else cached.push({ start: part.start, end: part.end });
+    offset = append(file, part);
+    if (error) throw error;
+    if (!info && (!Number.isSafeInteger(offset) || offset >= reader.total || offset <= part.start)) throw new Error("Cannot locate complete MP4 index");
+    return !info && offset === part.end;
+  }
   try {
+    if (options.streamPrefix) await reader.readPrefix(consume);
     for (let step = 0; !info; step++) {
-      if (step >= 512 || reader.stats.transferred_bytes >= 16 * MIB) throw new Error("MP4 index exceeds probe budget");
+      if (step >= 512 || reader.stats.transferred_bytes >= INDEX_LIMIT) throw new Error("MP4 index exceeds probe budget");
       const parts = await reader.read([{ start: offset, end: offset + chunkSize }]);
-      cached.push(...parts.map(({ start, end }) => ({ start, end })));
-      for (const part of parts) offset = append(file, part);
-      if (error) throw error;
-      if (!info && (!Number.isSafeInteger(offset) || offset >= reader.total || offset <= parts[0].start)) throw new Error("Cannot locate complete MP4 index");
+      for (const part of parts) consume(part);
     }
     if (info.isFragmented || file.moov?.mvex) throw new Error("Fragmented MP4 is outside this experiment");
     const track = info.audioTracks.find(item => item.codec.startsWith("mp4a.40."));
     if (!track || !track.nb_samples) throw new Error("No supported AAC track");
     const samples = file.getTrackSamplesInfo(track.id);
-    const plans = [0, 1024, 4096, 65536].map(maxGap => {
+    const plans = options.includePlans === false ? [] : [0, 1024, 4096, 65536].map(maxGap => {
       const ranges = remainingRanges(planAudioRanges(samples, reader.total, { maxGap }), cached);
       return { max_gap: maxGap, ranges: ranges.length, requests_128: Math.ceil(ranges.length / 128), payload_bytes: ranges.reduce((sum, r) => sum + r.end - r.start, 0) };
     });
@@ -229,7 +275,7 @@ export async function inspectAudio(url, options = {}) {
 }
 
 export async function downloadIndexedAudio(index, { batchSize = 128, concurrency = 4, maxGap = 0, signal, onProgress = () => {} } = {}) {
-  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 128 || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) throw new Error("Invalid range batching options");
+  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 256 || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) throw new Error("Invalid range batching options");
   const { file, reader, track, samples, cached } = index;
   const ranges = remainingRanges(planAudioRanges(samples, reader.total, { maxGap }), cached);
   const batches = [];
