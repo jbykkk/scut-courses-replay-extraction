@@ -73,12 +73,58 @@ export function parseMultipart(buffer, boundary) {
   return parts;
 }
 
+function waitForRetry(ms, signal) {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, ms);
+    function cancel() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+}
+
 export function createRangeReader(url, {
-  signal, fetchImpl = fetch, onBytes = () => {}, maxMediaBytes = Infinity,
+  signal, fetchImpl = fetch, onBytes = () => {}, maxMediaBytes = Infinity, refreshUrl, onRetry,
   stats = { requests: 0, transferred_bytes: 0 },
 } = {}) {
   let total = null;
   let validator = null;
+  let refresh;
+  let generation = 0;
+
+  async function request(headers) {
+    // A bare URL failing at byte zero needs the player, not another Range.
+    const firstProbe = stats.requests === 0 && !!headers;
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      const version = generation;
+      stats.requests++;
+      const response = await fetchImpl(url, {
+        headers, credentials: "include", signal: AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]),
+      });
+      if (firstProbe || ![500, 502, 503, 504].includes(response.status) || attempt >= 3) return response;
+      await response.body?.cancel().catch(() => {});
+      stats.retries = (stats.retries || 0) + 1;
+      onRetry?.(response.status, attempt + 1);
+      await waitForRetry(400 * 2 ** attempt, signal);
+      // Concurrent failed batches share one new URL. Keep the original
+      // validator and byte offsets so the next read verifies the same file.
+      if (attempt === 1 && refreshUrl && generation === version && generation < 2) {
+        refresh ??= refreshUrl().then(next => {
+          url = next;
+          generation++;
+          refresh = null;
+        });
+        await refresh;
+      }
+    }
+  }
+
   function checkValidator(response) {
     const etag = response.headers.get("ETag");
     const currentValidator = etag && !etag.startsWith("W/") ? etag : response.headers.get("Last-Modified");
@@ -92,10 +138,7 @@ export function createRangeReader(url, {
     // MP4Box has the index or asks to jump over the video payload.
     async readPrefix(consume) {
       signal?.throwIfAborted();
-      stats.requests++;
-      const response = await fetchImpl(url, {
-        credentials: "include", signal: AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]),
-      });
+      const response = await request();
       let stream;
       try {
         if (response.status !== 200) throw new MediaRequestError(response.status);
@@ -132,10 +175,7 @@ export function createRangeReader(url, {
       }
       const headers = { Range: `bytes=${requested.map(({ start, end }) => `${start}-${end - 1}`).join(",")}` };
       if (validator) headers["If-Range"] = validator;
-      stats.requests++;
-      const response = await fetchImpl(url, {
-        headers, credentials: "include", signal: AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]),
-      });
+      const response = await request(headers);
       let streamReader;
       try {
         // Never consume a full video when a server ignores or rejects Range.
