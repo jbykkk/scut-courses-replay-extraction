@@ -50,6 +50,11 @@ async function server(t, mode = "normal", data = fixture) {
       return { start, end: Math.min(last + 1, data.length) };
     });
     requests.push(ranges);
+    if (mode === "expired" && ranges.length > 1 && !req.url.includes("?fresh")) {
+      res.writeHead(500);
+      res.end();
+      return;
+    }
     if (mode === "player" && (ranges[0].start === 0 || req.headers["if-range"] !== '"stable"')) {
       res.writeHead(403);
       res.end();
@@ -342,4 +347,53 @@ test("failed player lookup does not download the bare URL again", async t => {
   const media = await server(t, "player");
   await assert.rejects(extractAudio(media.url, { getPlayerUrl: async () => { throw new Error("player timed out"); } }), /player timed out/);
   assert.deepEqual(media.requests, ["bare"]);
+});
+
+test("concurrent HTTP 500s refresh the player once and reuse the completed index", async t => {
+  const media = await server(t, "expired", padMediaData(interleavedFixture));
+  let refreshes = 0;
+  const result = await extractAudio(media.url, {
+    async getPlayerUrl() {
+      refreshes++;
+      await new Promise(resolve => setTimeout(resolve, 50));
+      return media.url + "?fresh";
+    },
+  });
+  assert.equal(refreshes, 1);
+  assert.equal(result.method, "ranges");
+  assert.equal(media.requests.filter(batch => batch[0]?.start === 0).length, 1);
+  assert.equal(result.retries, 8);
+  assert.equal(result.requests, media.requests.length);
+  assert.equal(result.transferredBytes, media.wireBytes);
+  assert.deepEqual(audioPackets(new Uint8Array(await result.blob.arrayBuffer())).bytes, audioPackets(interleavedFixture).bytes);
+});
+
+test("a transient 500 retries only the failed range with the original If-Range", async () => {
+  const calls = [];
+  const reader = createRangeReader("https://example.com/file", {
+    fetchImpl: async (_, { headers }) => {
+      calls.push(headers);
+      if (calls.length === 2) return new Response(null, { status: 500 });
+      const i = calls.length === 1 ? 0 : 1;
+      return new Response(Uint8Array.of(i), {
+        status: 206, headers: { "Content-Range": `bytes ${i}-${i}/2`, ETag: '"same"' },
+      });
+    },
+  });
+  await reader.read([{ start: 0, end: 1 }]);
+  await reader.read([{ start: 1, end: 2 }]);
+  assert.deepEqual(calls.map(h => h.Range), ["bytes=0-0", "bytes=1-1", "bytes=1-1"]);
+  assert.equal(calls[2]["If-Range"], '"same"');
+  assert.equal(reader.stats.retries, 1);
+});
+
+test("abort during server retry backoff does not start another request", async () => {
+  const controller = new AbortController();
+  const reader = createRangeReader("https://example.com/file", {
+    signal: controller.signal,
+    fetchImpl: async () => new Response(null, { status: 500 }),
+    onRetry: () => setTimeout(() => controller.abort(), 10),
+  });
+  await assert.rejects(reader.readPrefix(() => true), /abort/i);
+  assert.equal(reader.stats.requests, 1);
 });

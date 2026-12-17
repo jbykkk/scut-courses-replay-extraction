@@ -74,7 +74,8 @@ async function run(ids) {
             const amount = (received / 1024 / 1024).toFixed(1);
             if (details.progress != null) progress.value = Math.min(100, Math.round(details.progress * 100));
             else progress.removeAttribute("value");
-            const message = details.phase === "fallback" ? "正在改用兼容方式读取回放…"
+            const message = details.phase === "retry" ? `HTTP ${details.status} · 已读取 ${amount} MB，正在重试当前片段（${details.attempt}/3）…`
+              : details.phase === "fallback" ? "正在改用兼容方式读取回放…"
               : details.phase === "index" ? `正在读取回放索引 · 已读取 ${amount} MB…`
               : `已读取 ${amount} MB，正在提取音轨…`;
             setRow(id, "loading", message);
@@ -90,7 +91,7 @@ async function run(ids) {
           duration_seconds: Math.round(duration * 1000) / 1000,
           size_bytes: blob.size, codec, downloaded_at: new Date().toISOString(),
           download_method: audio.method, transferred_bytes: audio.transferredBytes,
-          media_size_bytes: audio.mediaBytes, media_requests: audio.requests,
+          media_size_bytes: audio.mediaBytes, media_requests: audio.requests, media_retries: audio.retries,
           ...(audio.fallbackReason ? { fallback_reason: audio.fallbackReason } : {}),
         });
         const savings = audio.transferredBytes < audio.mediaBytes

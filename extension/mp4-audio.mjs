@@ -115,15 +115,24 @@ export async function extractAudio(url, { signal, getPlayerUrl, onProgress = () 
   });
   try {
     notify();
-    const options = { signal: controller.signal, stats, maxMediaBytes: MAX_BYTES, onBytes: notify, includePlans: false };
+    const options = {
+      signal: controller.signal, stats, maxMediaBytes: MAX_BYTES, onBytes: notify, includePlans: false,
+      onRetry(status, attempt) {
+        onProgress(stats.transferred_bytes, index?.reader.total || 0, { phase: "retry", status, attempt, progress: fraction });
+      },
+      refreshUrl: getPlayerUrl && (async () => {
+        phase = "player";
+        url = await getPlayerUrl();
+        phase = index ? "audio" : "index";
+        return url;
+      }),
+    };
     try {
       index = await inspectAudio(url, options);
     } catch (error) {
       signal?.throwIfAborted();
       if (!(error instanceof MediaRequestError) || error.httpStatus !== 500 || stats.requests !== 1 || !getPlayerUrl) throw error;
-      phase = "player";
-      url = await getPlayerUrl();
-      phase = "index";
+      await options.refreshUrl();
       fromPlayer = true;
       fallbackReason = error.message;
       notify();
@@ -141,7 +150,7 @@ export async function extractAudio(url, { signal, getPlayerUrl, onProgress = () 
       blob, duration: index.track.duration / index.track.timescale, codec: index.track.codec,
       method: fromPlayer && !summary.audio_requests && summary.metadata_bytes === summary.media_bytes ? "full" : "ranges",
       transferredBytes: summary.transferred_bytes, mediaBytes: summary.media_bytes,
-      requests: summary.requests, fallbackReason,
+      requests: summary.requests, retries: stats.retries || 0, fallbackReason,
     };
   } catch (error) {
     signal?.throwIfAborted();
@@ -161,5 +170,5 @@ export async function extractAudio(url, { signal, getPlayerUrl, onProgress = () 
     },
   });
   return { ...result, transferredBytes: result.transferredBytes + stats.transferred_bytes,
-    requests: result.requests + stats.requests, fallbackReason };
+    requests: result.requests + stats.requests, retries: stats.retries || 0, fallbackReason };
 }
